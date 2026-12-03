@@ -1,0 +1,7 @@
+# 只认字节，不认规则：全仓禁换行转换
+* -text
+*.blend binary
+*.glb binary
+*.png binary
+*.jpg binary
+*.jpeg binary
