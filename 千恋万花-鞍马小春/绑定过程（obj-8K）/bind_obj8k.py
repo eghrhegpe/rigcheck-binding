@@ -1263,13 +1263,19 @@ def add_face_morphs(parts, rig):
             for c in (card, lash):
                 c.shape_key_add(name="Basis", from_mix=False)
                 k = c.shape_key_add(name="blink", from_mix=False)
+                kh = c.shape_key_add(name="blink_half", from_mix=False)
                 for i, v in enumerate(c.data.vertices):
-                    v0 = c.data.shape_keys.key_blocks["Basis"].data[i].co.copy()
-                    v0.z = top - 0.0003
-                    c.data.shape_keys.key_blocks["Basis"].data[i].co = v0
-                    k.data[i].co = v.co
+                    full = v.co.copy()                       # 完全铺开（闭眼）
+                    shut = full.copy(); shut.z = top - 0.0003  # 收成睫毛线上一条细边
+                    c.data.shape_keys.key_blocks["Basis"].data[i].co = shut
+                    k.data[i].co = full
+                    half = shut + (full - shut) * 0.68        # 半闭：眼睑盖到 68%，只留下方一小条眼白/睫毛
+                    half.z -= 0.0004
+                    kh.data[i].co = half
+                for kb in c.data.shape_keys.key_blocks:
+                    kb.value = 0.0
                 parts.append(c)
-                made.append(f"{c.name}:blink")
+                made.append(f"{c.name}:blink_half,blink")
         for mth in mouths[:1]:
             cx = 0.0
             w = 0.078 * fw
@@ -1292,7 +1298,17 @@ def add_face_morphs(parts, rig):
                 b.x = cx + (v.co.x - cx) * 1.30                  # 横向拉宽
                 b.z = cz + (v.co.z - cz) * 0.75 + 0.0018 * t * t  # 压扁 + 两端上翘
                 k2.data[i].co = b
-            made.append("mouth_inner:open,smile")
+            k3 = card.shape_key_add(name="o", from_mix=False)
+            for i, v in enumerate(card.data.vertices):
+                b = card.data.shape_keys.key_blocks["Basis"].data[i].co.copy()
+                b.x = cx + (v.co.x - cx) * 0.55                  # 收成小圆口
+                b.z = cz + (v.co.z - cz) * 1.15
+                k3.data[i].co = b
+            # Blender 5.x 新建键的默认 value 是 1.0，导出会变成 mesh.weights=[1,…]：
+            # 引擎里一打开就是闭眼张嘴。必须显式归零（glb_morph_peek 的 MORPH_WEIGHT_NONZERO 会抓）。
+            for kb in card.data.shape_keys.key_blocks:
+                kb.value = 0.0
+            made.append("mouth_inner:open,smile,o")
             parts.append(card)
             made.append(f"mouth_inner:open(uv={inner_uv[0]:.3f},{inner_uv[1]:.3f})")
             parts.append(card)
