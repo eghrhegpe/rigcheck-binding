@@ -24,6 +24,7 @@
 """
 import bpy
 import bmesh
+import math
 import json
 import os
 import sys
@@ -855,6 +856,7 @@ PART_LABEL = {
     "obi_bow": "腰带蝴蝶结", "obi_band": "腰带", "arm": "手臂与袖（含手）",
     "hair_tail": "马尾", "hair_bun": "丸子发髻", "hair_cap": "头顶与后发", "neck_head": "颈与头",
     "face": "面部", "face_line": "五官细件", "face_detail": "五官小件",
+    "eye": "眼片", "mouth": "嘴",
     "sleeve_trim": "袖口花边", "shoe": "凉鞋", "detail": "细节件", "panel": "衣片",
 }
 
@@ -878,6 +880,12 @@ def _part_slug(d):
             return "neck_head", "neck_head"
         if v >= 400:
             return "hair_cap", "hair_cap"
+        # 眼片：横长条（宽>20mm、高<15mm）、位于眼高、偏离中线
+        if 0.898 < d["cz"] < 0.920 and d["x1"] - d["x0"] > 0.020 and zh < 0.016 and 0.012 < abs(cx) < 0.055:
+            return "eye", f"eye_{side}"
+        # 嘴：中线、下巴上方、有明显高度
+        if abs(cx) < 0.012 and 0.820 < d["cz"] < 0.850 and zh > 0.006:
+            return "mouth", "mouth"
         if zh < 0.03 and d["y1"] < -0.03:
             return "face_line", "face_line"
         if cy < -0.02 and v >= 90:
@@ -919,6 +927,337 @@ def _part_stats(m, comp):
     return dict(v=len(comp), x0=min(xs), x1=max(xs), y0=min(ys), y1=max(ys),
                 z0=min(zs), z1=max(zs), cx=sum(xs) / len(xs), cy=sum(ys) / len(ys),
                 cz=sum(zs) / len(zs), dom=dom)
+
+
+def _sample_uv(obj, target_co):
+    """取 obj 上离 target_co 最近 loop 的 UV，用作卡片的纯色取样点。"""
+    best, uv_best = 1e9, (0.5, 0.5)
+    uv = obj.data.uv_layers.active
+    for poly in obj.data.polygons:
+        for li in poly.loop_indices:
+            co = obj.data.vertices[obj.data.loops[li].vertex_index].co
+            d = (co - target_co).length
+            if d < best:
+                best, uv_best = d, tuple(uv.data[li].uv)
+    return uv_best
+
+
+def _face_y_at(face, cx, cz, radius=0.03):
+    """脸面在 (x,z) 处的前表面 y（取半径内最靠前的顶点，再往前 3mm）。"""
+    ys = [v.co.y for v in face.data.vertices
+          if (v.co.x - cx) ** 2 + (v.co.z - cz) ** 2 < radius ** 2]
+    if not ys:
+        ys = [min((v.co.y for v in face.data.vertices), default=0.0)]
+    return min(ys) - 0.003
+
+
+def _make_card(name, cx, cz, w, h, y, uv, rig, bone="DEF-spine.006", rows=4, cols=5, curve=0.0):
+    """造一张贴着脸的薄卡片（网格），UV 全取同一点 → 纯色，跟随头部骨。"""
+    verts, faces = [], []
+    for r in range(rows):
+        for c in range(cols):
+            fx = c / (cols - 1) - 0.5
+            fz = r / (rows - 1) - 0.5
+            x = cx + fx * w
+            z = cz + fz * h
+            yy = y - curve * (fx * fx)      # 中间略微前凸，避免穿模
+            verts.append((x, yy, z))
+    for r in range(rows - 1):
+        for c in range(cols - 1):
+            a = r * cols + c
+            faces.append((a, a + 1, a + cols + 1, a + cols))
+    faces = [tuple(reversed(f)) for f in faces]     # 法线朝 -Y（朝镜头），否则背面受光发灰
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    uvl = me.uv_layers.new(name="UVMap")
+    for poly in me.polygons:
+        for li in poly.loop_indices:
+            uvl.data[li].uv = uv
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    vg = ob.vertex_groups.new(name=bone)
+    vg.add(list(range(len(me.vertices))), 1.0, "REPLACE")
+    md = ob.modifiers.new("Armature", "ARMATURE")
+    md.object = rig
+    ob.parent = rig
+    ob.matrix_parent_inverse = rig.matrix_world.inverted()
+    # 材质沿用面部材质（同一张 atlas）
+    face_mat = None
+    for o in bpy.context.scene.objects:
+        if o.name == "face" and o.data.materials:
+            face_mat = o.data.materials[0]
+            break
+    if face_mat:
+        me.materials.append(face_mat)
+    return ob
+
+
+def _flat_mat(name, rgb, rough=0.92, emit=0.0):
+    """卡片的纯色材质：不走贴图，避免 UV 采样落到 atlas 杂色区。"""
+    m = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    m.use_nodes = True
+    bsdf = m.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
+    bsdf.inputs["Roughness"].default_value = rough
+    if emit > 0:
+        bsdf.inputs["Emission Color"].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
+        bsdf.inputs["Emission Strength"].default_value = emit
+    for k in ("Specular IOR Level", "Specular"):
+        if k in bsdf.inputs:
+            bsdf.inputs[k].default_value = 0.15
+            break
+    return m
+
+
+def _make_disc(name, cx, cz, w, h, y, uv, rig, bone="DEF-spine.006", rings=3, segs=24, curve=0.0025, mat=None):
+    """椭圆盘（眼睑/口腔卡片）：同心环 + 扇形，边缘圆润，UV 全取同一点 → 纯色。"""
+    verts = [(cx, y, cz)]
+    for r in range(1, rings + 1):
+        rr = r / rings
+        for s_i in range(segs):
+            a = 2 * math.pi * s_i / segs
+            x = cx + math.cos(a) * rr * w * 0.5
+            z = cz + math.sin(a) * rr * h * 0.5
+            yy = y - curve * (1 - rr * rr)
+            verts.append((x, yy, z))
+    faces = []
+    for s_i in range(segs):
+        faces.append((0, 1 + s_i, 1 + (s_i + 1) % segs))
+    for r in range(rings - 1):
+        base0 = 1 + r * segs
+        base1 = 1 + (r + 1) * segs
+        for s_i in range(segs):
+            a = base0 + s_i
+            b = base0 + (s_i + 1) % segs
+            c = base1 + (s_i + 1) % segs
+            d = base1 + s_i
+            faces.append((a, b, c, d))
+    faces = [tuple(reversed(f)) for f in faces]     # 法线朝 -Y（朝镜头），否则背面受光发灰
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    uvl = me.uv_layers.new(name="UVMap")
+    for poly in me.polygons:
+        for li in poly.loop_indices:
+            uvl.data[li].uv = uv
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    vg = ob.vertex_groups.new(name=bone)
+    vg.add(list(range(len(me.vertices))), 1.0, "REPLACE")
+    md = ob.modifiers.new("Armature", "ARMATURE")
+    md.object = rig
+    ob.parent = rig
+    ob.matrix_parent_inverse = rig.matrix_world.inverted()
+    if mat is not None:
+        me.materials.append(mat)
+    else:
+        for o in bpy.context.scene.objects:
+            if o.name == "face" and o.data.materials:
+                me.materials.append(o.data.materials[0])
+                break
+    return ob
+
+
+def _color_at_point(part, xyz, rad=0.02, size=1024):
+    """取 part 上「几何点附近」loop 的 atlas 平均色——按位置取才对应真实皮肤色。"""
+    img = None
+    for m in part.data.materials:
+        if m and m.use_nodes:
+            for n in m.node_tree.nodes:
+                if n.type == "TEX_IMAGE" and n.image:
+                    img = n.image
+                    break
+        if img:
+            break
+    if img is None:
+        return (0.85, 0.75, 0.72)
+    small = img.copy()
+    small.scale(size, size)
+    px = list(small.pixels)
+    me = part.data
+    flat = [0.0] * (len(me.loops) * 2)
+    me.uv_layers.active.data.foreach_get("uv", flat)
+    cx, cy_, cz = xyz
+    acc = [0.0, 0.0, 0.0]
+    n = 0
+    for poly in me.polygons:
+        for li in poly.loop_indices:
+            v = me.vertices[me.loops[li].vertex_index].co
+            if abs(v.x - cx) > rad or abs(v.z - cz) > rad:
+                continue
+            u, vv = flat[2 * li], flat[2 * li + 1]
+            xi = int(min(max(u, 0), 0.999) * (size - 1))
+            yi = int(min(max(vv, 0), 0.999) * (size - 1))
+            o = (yi * size + xi) * 4
+            acc[0] += px[o]; acc[1] += px[o + 1]; acc[2] += px[o + 2]
+            n += 1
+    bpy.data.images.remove(small)
+    return tuple(c / n for c in acc) if n else (0.85, 0.75, 0.72)
+
+
+def _local_color(part, uv, rad=0.02, size=1024):
+    """取 part 上 UV 邻域的平均 atlas 颜色（避开单点采样被缩略混色骗）。"""
+    img = None
+    for m in part.data.materials:
+        if m and m.use_nodes:
+            for n in m.node_tree.nodes:
+                if n.type == "TEX_IMAGE" and n.image:
+                    img = n.image
+                    break
+        if img:
+            break
+    if img is None:
+        return (0.80, 0.62, 0.60)
+    small = img.copy()
+    small.scale(size, size)
+    px = list(small.pixels)
+    me = part.data
+    flat = [0.0] * (len(me.loops) * 2)
+    me.uv_layers.active.data.foreach_get("uv", flat)
+    acc = [0.0, 0.0, 0.0]
+    n = 0
+    for li in range(len(me.loops)):
+        u, v = flat[2 * li], flat[2 * li + 1]
+        if abs(u - uv[0]) > rad or abs(v - uv[1]) > rad:
+            continue
+        xi = int(min(max(u, 0), 0.999) * (size - 1))
+        yi = int(min(max(v, 0), 0.999) * (size - 1))
+        o = (yi * size + xi) * 4
+        acc[0] += px[o]; acc[1] += px[o + 1]; acc[2] += px[o + 2]
+        n += 1
+    bpy.data.images.remove(small)
+    return tuple(c / n for c in acc) if n else (0.80, 0.62, 0.60)
+
+
+def _darkest_uv(parts, max_verts=500):
+    """挑「平均色最暗的小件」的 UV 均值作文档口内色。
+
+    单点采样会被缩略混色骗（实测在 256 图上取到"全黑"的点，原图那里其实是白色），
+    改用整件平均：睫毛/唇缝这类小件的平均色才稳定偏暗。
+    """
+    img = None
+    for o in parts:
+        for m in o.data.materials:
+            if m and m.use_nodes:
+                for n in m.node_tree.nodes:
+                    if n.type == "TEX_IMAGE" and n.image:
+                        img = n.image
+                        break
+            if img:
+                break
+        if img:
+            break
+    if img is None:
+        return (0.5, 0.5)
+    small = img.copy()
+    small.scale(1024, 1024)
+    px = list(small.pixels)
+
+    def col_at(u, v):
+        xi = int(min(max(u, 0), 0.999) * 1023)
+        yi = int(min(max(v, 0), 0.999) * 1023)
+        o = (yi * 1024 + xi) * 4
+        return px[o], px[o + 1], px[o + 2]
+
+    best, best_uv = 9e9, (0.5, 0.5)
+    for o in parts:
+        me = o.data
+        if not me.uv_layers or len(me.loops) == 0 or len(me.vertices) > max_verts:
+            continue
+        flat = [0.0] * (len(me.loops) * 2)
+        me.uv_layers.active.data.foreach_get("uv", flat)
+        acc = [0.0, 0.0, 0.0]
+        n = len(me.loops)
+        for li in range(n):
+            r, g, b = col_at(flat[2 * li], flat[2 * li + 1])
+            acc[0] += r; acc[1] += g; acc[2] += b
+        acc = [c / n for c in acc]
+        lum = 0.299 * acc[0] + 0.587 * acc[1] + 0.114 * acc[2]
+        if lum < best:
+            best = lum
+            best_uv = (sum(flat[0::2]) / n, sum(flat[1::2]) / n)
+            best_name = o.name
+    bpy.data.images.remove(small)
+    log(f"口腔取色：{best_name} 平均亮度 {best:.2f}, uv={best_uv[0]:.3f},{best_uv[1]:.3f}")
+    return best_uv
+
+
+def add_face_morphs(parts, rig):
+    """贴图脸做眨眼/口型的正解：补「眼睑卡片」「口腔卡片」，靠形态键伸缩。
+
+    本件五官全画在 8K atlas 上（隐藏 eye_*/mouth_* 几何后画面无变化，实测），
+    所以压眼片/嘴片不会有任何效果。改为在眼前贴一张肤色卡片：
+    Basis 时缩成一条细边藏在睫毛线下，blink=1 时铺满眼睛 → 读作闭眼；
+    嘴同理，口腔卡片铺开露出偏暗色，读作张嘴。
+    """
+    face = next((o for o in parts if o.name == "face"), None)
+    eyes = [o for o in parts if o.name.startswith("eye_")]
+    mouths = [o for o in parts if o.name.startswith("mouth")]
+    made = []
+    if face is not None:
+        fxs0 = [v.co.x for v in face.data.vertices]; fzs0 = [v.co.z for v in face.data.vertices]
+        fw0 = max(fxs0) - min(fxs0); fz00 = min(fzs0); fh0 = max(fzs0) - fz00
+        fxs = [v.co.x for v in face.data.vertices]
+        fzs = [v.co.z for v in face.data.vertices]
+        fw = max(fxs) - min(fxs)
+        fz0 = min(fzs)
+        fh = max(fzs) - fz0
+        # 肤色：取额头 UV 邻域的平均 atlas 颜色，再走纯色材质（贴图单点会有杂色/混色）
+        skin_uv = _sample_uv(face, Vector((0.0, -0.075, fz0 + 0.72 * fh)))
+        eyel_z = fz0 + 0.235 * fh
+        skin_rgb = _color_at_point(face, (0.0, 0.0, eyel_z + 0.10 * fh), rad=0.045)
+        skin_rgb = tuple(0.75 * c + 0.25 * w for c, w in zip(skin_rgb, (0.95, 0.88, 0.86)))   # 提亮降饱和：打光会把脸洗白，卡片直接用 atlas 原色会偏艳
+        log(f"眼睑肤色 {skin_rgb[0]:.2f},{skin_rgb[1]:.2f},{skin_rgb[2]:.2f}")
+        mat_skin = _flat_mat("card_skin", skin_rgb, 0.95, emit=0.28)   # 眼窝被刘海压暗，补一点自发光才和脸颊同调
+        mat_lash = _flat_mat("card_lash", (skin_rgb[0] * 0.52, skin_rgb[1] * 0.38, skin_rgb[2] * 0.44), 0.85, emit=0.12)
+        inner_uv = _darkest_uv([o for o in parts if not o.name.startswith(("eyelid_", "lash_", "mouth_inner"))])
+        mat_mouth = _flat_mat("card_mouth", (0.13, 0.075, 0.085), 0.9, emit=0.05)
+        for side, sgn in (("R", -1), ("L", 1)):
+            cx = sgn * 0.21 * fw
+            cz = fz0 + 0.235 * fh
+            w = 0.155 * fw
+            h = 0.165 * fh
+            cy = _face_y_at(face, cx, cz)
+            card = _make_disc(f"eyelid_{side}", cx, cz, w * 1.06, h * 0.92, cy,
+                              skin_uv, rig, curve=0.0, mat=mat_skin)
+            lash = _make_disc(f"lash_{side}", cx, cz - h * 0.40, w * 0.94, h * 0.13,
+                              cy - 0.0015, skin_uv, rig, curve=0.0, rings=2, segs=18, mat=mat_lash)
+            for v in lash.data.vertices:          # 中间下垂 1.6mm，读作闭眼的弧线而非直杠
+                t = min(abs(v.co.x - cx) / (w * 0.47), 1.0)
+                v.co.z -= 0.0016 * (1.0 - t * t)
+            top = cz + h * 0.44
+            for c in (card, lash):
+                c.shape_key_add(name="Basis", from_mix=False)
+                k = c.shape_key_add(name="blink", from_mix=False)
+                for i, v in enumerate(c.data.vertices):
+                    v0 = c.data.shape_keys.key_blocks["Basis"].data[i].co.copy()
+                    v0.z = top - 0.0003
+                    c.data.shape_keys.key_blocks["Basis"].data[i].co = v0
+                    k.data[i].co = v.co
+                parts.append(c)
+                made.append(f"{c.name}:blink")
+        for mth in mouths[:1]:
+            cx = 0.0
+            w = 0.078 * fw
+            h = 0.042 * fw
+            cz = fz0 + 0.052 * fh - 0.007      # 实测卡片浮在唇线上方约 15px，下移对齐
+            cy = min(v.co.y for v in face.data.vertices) - 0.003   # 嘴区顶点稀疏，直接取整脸最前
+            card = _make_disc("mouth_inner", cx, cz, w, h, cy, inner_uv,
+                              rig, curve=0.0010, rings=2, segs=18, mat=mat_mouth)
+            card.shape_key_add(name="Basis", from_mix=False)
+            k = card.shape_key_add(name="open", from_mix=False)
+            for i, v in enumerate(card.data.vertices):
+                v0 = card.data.shape_keys.key_blocks["Basis"].data[i].co.copy()
+                v0.z = cz - h * 0.44
+                card.data.shape_keys.key_blocks["Basis"].data[i].co = v0
+                k.data[i].co = v.co
+            made.append("mouth_inner:open")
+            parts.append(card)
+            made.append(f"mouth_inner:open(uv={inner_uv[0]:.3f},{inner_uv[1]:.3f})")
+            parts.append(card)
+    log("形态键/卡片：" + (", ".join(made) if made else "无"))
+    return made
 
 
 def split_into_parts(m, rig, tag, out_dir):
@@ -992,6 +1331,8 @@ def split_into_parts(m, rig, tag, out_dir):
         o.parent = rig
         o.matrix_parent_inverse = rig.matrix_world.inverted()
 
+    morph_keys = add_face_morphs(parts, rig)
+
     # 拆件工程里不留原始整网格（否则与 53 件完全重叠，渲染会花斑）
     bpy.data.objects.remove(m, do_unlink=True)
 
@@ -1002,7 +1343,7 @@ def split_into_parts(m, rig, tag, out_dir):
     log(f"拆件：{len(parts)} 个对象，语义分组 " +
         ", ".join(f"{PART_LABEL.get(g, g)}×{n}" for g, n in
                   sorted(groups.items(), key=lambda kv: -kv[1])))
-    return parts, records
+    return parts, records, morph_keys
 
 
 def main():
@@ -1061,7 +1402,7 @@ def main():
         log(f"导出 {out_glb} ({os.path.getsize(out_glb)/1e6:.1f} MB)")
 
     if a.get("split"):
-        parts, records = split_into_parts(m, rig, tag, a["out_dir"])
+        parts, records, morph_keys = split_into_parts(m, rig, tag, a["out_dir"])
         split_blend = os.path.join(a["out_dir"], f"bind_{tag}_split.blend")
         bpy.ops.wm.save_as_mainfile(filepath=split_blend, compress=True)
         split_glb = os.path.join(a["out_dir"], f"bind_{tag}_split.glb")
@@ -1078,7 +1419,8 @@ def main():
         info["split"] = {"parts": len(parts),
                          "glb_bytes": os.path.getsize(split_glb),
                          "names": [o.name for o in parts],
-                         "manifest": records}
+                         "manifest": records,
+                         "morphs": morph_keys}
 
     info.update({"deform_bones": deform, "weights": wstats,
                  "glb_bytes": os.path.getsize(out_glb) if a["glb"] else None})
