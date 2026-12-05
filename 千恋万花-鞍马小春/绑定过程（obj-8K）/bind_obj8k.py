@@ -1310,8 +1310,12 @@ def add_face_morphs(parts, rig):
                 kb.value = 0.0
             made.append("mouth_inner:open,smile,o")
             parts.append(card)
-            made.append(f"mouth_inner:open(uv={inner_uv[0]:.3f},{inner_uv[1]:.3f})")
-            parts.append(card)
+    # 卡片是 _make_disc() 里直接 link 进场景的，忘了 append 到 parts 就只会留在场景里、
+    # 不进导出选择集 —— glb 里少一件，形态键看着"导出成功"其实没有。这里硬拦。
+    allm = [o for o in bpy.context.scene.objects if o.type == "MESH" and o.data.shape_keys]
+    missing = [o.name for o in allm if o not in parts]
+    if missing:
+        raise RuntimeError(f"带形态键的件没进 parts（不会导出）：{missing}")
     log("形态键/卡片：" + (", ".join(made) if made else "无"))
     return made
 
