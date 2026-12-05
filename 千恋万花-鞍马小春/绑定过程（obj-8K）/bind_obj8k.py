@@ -856,6 +856,7 @@ PART_LABEL = {
     "obi_bow": "腰带蝴蝶结", "obi_band": "腰带", "arm": "手臂与袖（含手）",
     "hair_tail": "马尾", "hair_bun": "丸子发髻", "hair_cap": "头顶与后发", "neck_head": "颈与头",
     "face": "面部", "face_line": "五官细件", "face_detail": "五官小件",
+    "brow": "眉毛", "brow_tail": "眉毛尾段", "iris": "眼珠", "lash": "睫毛线", "glint": "眼中高光",
     "eye": "眼片", "mouth": "嘴",
     "sleeve_trim": "袖口花边", "shoe": "凉鞋", "detail": "细节件", "panel": "衣片",
 }
@@ -884,8 +885,8 @@ def _part_slug(d):
         if 0.898 < d["cz"] < 0.920 and d["x1"] - d["x0"] > 0.020 and zh < 0.016 and 0.012 < abs(cx) < 0.055:
             return "eye", f"eye_{side}"
         # 嘴：中线、下巴上方、有明显高度
-        if abs(cx) < 0.012 and 0.820 < d["cz"] < 0.850 and zh > 0.006:
-            return "mouth", "mouth"
+        if abs(cx) < 0.012 and 0.820 < d["cz"] < 0.858 and zh > 0.008:
+            return "mouth", ("mouth_upper" if d["cz"] > 0.845 else "mouth_lower")
         if zh < 0.03 and d["y1"] < -0.03:
             return "face_line", "face_line"
         if cy < -0.02 and v >= 90:
@@ -913,6 +914,38 @@ def _part_slug(d):
     if abs(cx) < 0.06 and 0.60 < d["cz"] < 0.72 and (d["y1"] < -0.02 or d["y0"] > 0.015):
         return "obi_bow", "obi_bow"
     return "detail", f"detail_{side}"
+
+
+def _refine_face_name(grp, slug, d):
+    """五官小件精分类。
+
+    这批件都在脸壳内侧（渲染时被脸片挡住，隐藏它们画面无变化），靠「只渲这 15 件 +
+    按件上色」的隔离渲染逐件核对得到几何签名：
+      眉毛      w≈33mm / h≈11mm，位于 z 0.901–0.913（eye_* 实为眉毛，不是眼片）
+      眼珠      w≈19mm / h≈29mm（竖椭圆）
+      上/下睫毛  w≈12mm / h≈2–3mm，贴在眼珠上缘 / 下缘
+      眼中高光  w≈3–4mm 的小点
+      眉尾      w≈11mm，在眼角外侧 x≈-0.05
+    """
+    x0, x1, cx = d["x0"], d["x1"], d["cx"]
+    zh = d["z1"] - d["z0"]
+    w = x1 - x0
+    side = "L" if cx > 0 else "R"
+    if grp == "eye":
+        return "brow", f"brow_{side}"
+    if grp != "face_line":
+        return grp, slug
+    if w >= 0.015 and zh >= 0.015:
+        return "iris", f"iris_{side}"
+    if zh <= 0.006 and w >= 0.010:
+        if d["cz"] > 0.895 and cx < -0.045:
+            return "brow_tail", "brow_tail_R"
+        return "lash", (f"lash_upper_{side}" if d["cz"] > 0.875 else f"lash_lower_{side}")
+    if w <= 0.006:
+        return "glint", f"glint_{side}"
+    if d["cz"] > 0.895:
+        return "brow_tail", f"brow_tail_{side}"
+    return grp, slug
 
 
 def _part_stats(m, comp):
@@ -1252,7 +1285,14 @@ def add_face_morphs(parts, rig):
                 v0.z = cz - h * 0.44
                 card.data.shape_keys.key_blocks["Basis"].data[i].co = v0
                 k.data[i].co = v.co
-            made.append("mouth_inner:open")
+            k2 = card.shape_key_add(name="smile", from_mix=False)
+            for i, v in enumerate(card.data.vertices):
+                b = card.data.shape_keys.key_blocks["Basis"].data[i].co.copy()
+                t = (v.co.x - cx) / max(w * 0.5, 1e-6)          # -1..1
+                b.x = cx + (v.co.x - cx) * 1.30                  # 横向拉宽
+                b.z = cz + (v.co.z - cz) * 0.75 + 0.0018 * t * t  # 压扁 + 两端上翘
+                k2.data[i].co = b
+            made.append("mouth_inner:open,smile")
             parts.append(card)
             made.append(f"mouth_inner:open(uv={inner_uv[0]:.3f},{inner_uv[1]:.3f})")
             parts.append(card)
@@ -1272,6 +1312,7 @@ def split_into_parts(m, rig, tag, out_dir):
     for comp in islands_of(m):
         d = _part_stats(m, comp)
         grp, slug = _part_slug(d)
+        grp, slug = _refine_face_name(grp, slug, d)
         stats.append((comp, d, grp, slug))
     stats.sort(key=lambda t: -t[1]["v"])
     seen = {}
