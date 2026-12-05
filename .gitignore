@@ -10,5 +10,10 @@ _tmp_*
 !**/绑定过程石山/**/*.py
 !**/绑定过程石山/**/*.md
 
-# node_modules 为 npm 构建产物(可重产)，不进石山仓
+# node_modules 为 npm 构建产物(可重产，按 package-lock.json 锁定重装)，不进石山仓
 node_modules/
+# VRM 引擎验收链(vrm_engine_test，docs/755 §7.6.11/12 留档)：.mjs 脚本+两个 npm 清单定向入白名单，
+# 复现=node install + node engine_check.mjs <glb>；输出件(re_*.json/engine_readout/日志)可重产不入库
+!**/vrm_engine_test/**/*.mjs
+!**/vrm_engine_test/package.json
+!**/vrm_engine_test/package-lock.json

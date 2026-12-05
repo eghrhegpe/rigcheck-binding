@@ -1,0 +1,15 @@
+import fs from 'node:fs';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin } from '@pixiv/three-vrm';
+const GLB = process.argv[2];
+globalThis.self ??= globalThis;
+const loader = new GLTFLoader();
+loader.register((parser) => new VRMLoaderPlugin(parser));
+const buf = fs.readFileSync(GLB);
+const ab = buf.buffer.slice(buf.byteOffset, buf.byteLength);
+const gltf = await loader.parseAsync(ab, '');
+let sk = null;
+gltf.scene.traverse((o) => { if (o.isSkinnedMesh && !sk) sk = o; });
+console.log('skinned:', !!sk, sk?.type);
+console.log('geo attrs:', Object.keys(sk.geometry.attributes));
+console.log('skeleton bones:', sk.skeleton?.bones.length, 'boneInverses:', sk.skeleton?.boneInverses?.length);

@@ -1,0 +1,13 @@
+import fs from 'node:fs';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin } from '@pixiv/three-vrm';
+const GLB = process.argv[2];
+globalThis.self ??= globalThis;
+const loader = new GLTFLoader();
+loader.register((parser) => new VRMLoaderPlugin(parser));
+const buf = fs.readFileSync(GLB);
+const ab = buf.buffer.slice(buf.byteOffset, buf.byteLength);
+const gltf = await loader.parseAsync(ab, '');
+const names = [];
+gltf.scene.traverse((o) => { if (o.name) names.push(o.name); });
+console.log(names.filter((n) => /calf|thigh|spine|skirt|foot|shin|knee/i.test(n)).join('\n'));
