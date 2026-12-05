@@ -1,22 +1,22 @@
-import bpy, sys, os
-argv=sys.argv[sys.argv.index("--")+1:]
+"""单态渲染：把某个形态键设成某个值渲一张，用来逐态核对观感。
+
+跑法：
+    blender -b --factory-startup --python face_one.py -- <split.blend> <out.png> <key> <value>
+    （key 用 none 表示全部清零）
+
+渲染口径在 `face_render.py`（单源，别在这里抄）；之前两个调用脚本各抄一份，
+`view_transform` 就在两边都漏掉，导致配色标定整体偏了一个色阶。
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import face_render  # noqa: E402
+
+argv = sys.argv[sys.argv.index("--") + 1:]
 blend, out, key, val = argv[0], argv[1], argv[2], float(argv[3])
-bpy.ops.wm.open_mainfile(filepath=blend)
-sc=bpy.context.scene
-sc.render.engine="BLENDER_EEVEE"; sc.render.resolution_x=640; sc.render.resolution_y=640
-sc.view_settings.view_transform="Standard"
-w = bpy.data.worlds[0] if bpy.data.worlds else bpy.data.worlds.new("W")
-sc.world=w; w.use_nodes=True
-w.node_tree.nodes["Background"].inputs[0].default_value=(0.66,0.66,0.68,1)
-w.node_tree.nodes["Background"].inputs[1].default_value=1.3
-camd=bpy.data.cameras.new("C"); cam=bpy.data.objects.new("C",camd); sc.collection.objects.link(cam); sc.camera=cam
-camd.type="ORTHO"; camd.ortho_scale=0.30
-t=bpy.data.objects.new("T",None); sc.collection.objects.link(t); t.location=(0,0,0.90)
-c=cam.constraints.new("TRACK_TO"); c.target=t; c.track_axis="TRACK_NEGATIVE_Z"; c.up_axis="UP_Y"
-cam.location=(0,-1.2,0.90)
-for o in sc.objects:
-    if o.type=="MESH" and o.data.shape_keys:
-        for kb in o.data.shape_keys.key_blocks: kb.value = val if kb.name==key else 0.0
-bpy.context.view_layer.update()
-sc.render.filepath=out; bpy.ops.render.render(write_still=True)
+
+scene, parts = face_render.setup(blend)
+face_render.set_keys(parts, **({} if key == "none" else {key: val}))
+face_render.render(scene, out)
 print("ONE_OK")
