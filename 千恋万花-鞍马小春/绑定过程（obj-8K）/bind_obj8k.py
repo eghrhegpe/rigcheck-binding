@@ -41,7 +41,7 @@ RATIO = {  # 以身高为 1 的躯干/腿比例（源自 docs/500 小春 v2 实�
 
 def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    a = {"glb": True, "tex": None}
+    a = {"glb": True, "tex": None, "split": False}
     i = 0
     while i < len(argv):
         k = argv[i]
@@ -55,6 +55,8 @@ def parse_args():
             a["tex"] = argv[i + 1]; i += 2
         elif k == "--weights-from":
             a["weights_from"] = argv[i + 1]; i += 2
+        elif k == "--split":
+            a["split"] = True; i += 1
         elif k == "--no-glb":
             a["glb"] = False; i += 1
         else:
@@ -214,6 +216,7 @@ def measure(m):
             if len(left):
                 info[f"{tag}_x"] = round(float(np.abs(left[:, 0]).mean()), 4)
     info["legs_ok"] = "knee_x" in info
+    info["knee_z"] = round(0.2307 * H / 0.9995, 4)   # 与 RATIO["knee"] 同口径，按身高折算
     log(f"测量 H={info['height']} 肩x={shoulder_x} 肘x={elbow_x} 腕x={wrist_x} 颈z={info['neck_z']}")
     return co, info
 
@@ -574,6 +577,174 @@ def transfer_weights(m, src_blend):
     log(f"手指组并回 hand：{moved} 条权重记录")
 
 
+def islands_of(m):
+    """连通块划分（按边）。返回 [[顶点下标...], ...]。"""
+    n = len(m.data.vertices)
+    adj = {i: set() for i in range(n)}
+    for e in m.data.edges:
+        a, b = e.vertices
+        adj[a].add(b); adj[b].add(a)
+    seen, out = set(), []
+    for v0 in range(n):
+        if v0 in seen:
+            continue
+        st, comp = [v0], []
+        seen.add(v0)
+        while st:
+            x = st.pop(); comp.append(x)
+            for y in adj[x]:
+                if y not in seen:
+                    seen.add(y); st.append(y)
+        out.append(comp)
+    return out
+
+
+def strip_side_bleed(m, info, margin=0.02):
+    """清掉左右串权重：|x| > margin·H 的顶点不许带对侧 .L/.R 组。
+
+    跨对称供体做最近表面迁移时，靠近中线的脚/腿会把左右两只骨一起拉上，
+    抬一只脚就被撕成两半。这里按顶点 x 符号硬切，再归一化。
+    """
+    import re
+    side_re = {"R": re.compile(r"\.R(\.\d+)?$"), "L": re.compile(r"\.L(\.\d+)?$")}
+    H = info["height"]
+    thr = margin * H
+    stripped = 0
+    for v in m.data.vertices:
+        if abs(v.co.x) <= thr:
+            continue
+        bad = "R" if v.co.x > 0 else "L"
+        kill = [g.group for g in v.groups if side_re[bad].search(m.vertex_groups[g.group].name)]
+        if not kill:
+            continue
+        witness = max(kill, key=lambda gi: next(g.weight for g in v.groups if g.group == gi))
+        wmax = next(g.weight for g in v.groups if g.group == witness)
+        for gi in kill:
+            m.vertex_groups[gi].remove([v.index])
+        tot = sum(g.weight for g in v.groups)
+        if tot > 1e-6:
+            for g in v.groups:
+                m.vertex_groups[g.group].add([v.index], g.weight / tot, "REPLACE")
+        else:
+            # 整点都挂在错侧：换成同名对侧骨，别留无权重顶点
+            name = m.vertex_groups[witness].name
+            if side_re["R"].search(name):
+                swap = side_re["R"].sub(".L" + (name[name.index(".R") + 2:]), name)
+            elif side_re["L"].search(name):
+                swap = side_re["L"].sub(".R" + (name[name.index(".L") + 2:]), name)
+            else:
+                swap = name
+            vg = m.vertex_groups.get(swap) or m.vertex_groups.new(name=swap)
+            vg.add([v.index], wmax, "REPLACE")
+        stripped += 1
+    log(f"左右串权重清理：{stripped} 顶点")
+
+
+def leg_chain_weights(m, info, rig):
+    """腿按骨链 z 分段重算（thigh → thigh.001 → shin → shin.001 → foot → toe）。
+
+    供体网格的大腿被和服盖住，那一段皮肤拿到的多是躯干骨权重（实测 z=0.44 处
+    spine 占 38%），抬腿时上半段拖在后面，膝上折出一道硬台阶。
+    这里按本骨架实际骨段中心做线性过渡，并把作用域限制在「腿圆柱」内，
+    避免把裙摆（同一连通块）也拉进腿链。
+    """
+    H = info["height"]
+    leg_x = info.get("knee_x") or 0.073 * H
+    radius = 0.055 * H
+
+    def chain(side):
+        names = [f"DEF-thigh.{side}", f"DEF-thigh.{side}.001", f"DEF-shin.{side}",
+                 f"DEF-shin.{side}.001", f"DEF-foot.{side}", f"DEF-toe.{side}"]
+        out = []
+        for nm in names:
+            b = rig.data.bones.get(nm)
+            if b:
+                out.append((nm, 0.5 * (b.head_local.z + b.tail_local.z)))
+        return out
+
+    chains = {s: chain(s) for s in ("L", "R")}
+    pelvis = [("DEF-pelvis.L", 0.437), ("DEF-pelvis.R", 0.437)]
+    touched = {}
+    for v in m.data.vertices:
+        x, y, z = v.co
+        if z > 0.50 * H or abs(x) < 0.012 * H:
+            continue
+        side = "L" if x > 0 else "R"
+        if abs(abs(x) - leg_x) > radius:
+            continue
+        pts = chains[side]
+        if not pts or z > pts[0][1] + 0.06 * H:
+            continue
+        # 找相邻两段中心
+        if z >= pts[0][1]:
+            # 髋部：thigh 与 pelvis 过渡
+            t = min(1.0, (z - pts[0][1]) / (0.05 * H))
+            pairs = [(pts[0][0], 1 - t), ("DEF-pelvis.%s" % side, t * 0.8), ("DEF-spine", t * 0.2)]
+        elif z <= pts[-1][1]:
+            pairs = [(pts[-1][0], 1.0)]
+        else:
+            pairs = None
+            for i in range(len(pts) - 1):
+                z0, z1 = pts[i][1], pts[i + 1][1]
+                if z1 <= z <= z0:
+                    t = (z0 - z) / max(z0 - z1, 1e-6)
+                    pairs = [(pts[i][0], 1 - t), (pts[i + 1][0], t)]
+                    break
+            if pairs is None:
+                pairs = [(pts[-1][0], 1.0)]
+        for g in list(m.vertex_groups):
+            g.remove([v.index])
+        for name, w in pairs:
+            if w > 1e-4:
+                vg = m.vertex_groups.get(name) or m.vertex_groups.new(name=name)
+                vg.add([v.index], w, "REPLACE")
+        touched[side] = touched.get(side, 0) + 1
+    log(f"腿链重算：L {touched.get('L', 0)} / R {touched.get('R', 0)} 顶点")
+
+
+def glue_accessories_to_body(m, info, small_max=700):
+    """小配件（凉鞋、蝴蝶结、袖口花边）就近抄本体皮肤权重，而不是整件刚挂。
+
+    整件刚挂会让鞋带跟着脚掌转、与跟小腿转的脚踝皮肤脱开；
+    改成「每个顶点就近取本体最近顶点的权重」，鞋带自然跟着脚踝、鞋底跟着脚掌。
+    """
+    from mathutils.kdtree import KDTree
+    isl = islands_of(m)
+    big = [c for c in isl if len(c) >= small_max]
+    if not big:
+        log("就近抄权重：没找到本体岛，跳过")
+        return
+    donor_idx = [i for c in big for i in c]
+    kd = KDTree(len(donor_idx))
+    for k, vi in enumerate(donor_idx):
+        kd.insert(m.data.vertices[vi].co, k)
+    kd.balance()
+
+    donor_w = {}
+    for vi in donor_idx:
+        donor_w[vi] = [(m.vertex_groups[g.group].name, g.weight)
+                       for g in m.data.vertices[vi].groups if g.weight > 1e-4]
+
+    glued = 0
+    nverts = 0
+    for comp in isl:
+        if len(comp) >= small_max:
+            continue
+        # 构 KD 时排除自身岛：本体岛都更大，直接取最近本体顶点即可
+        for vi in comp:
+            co = m.data.vertices[vi].co
+            _, k, _ = kd.find(co)
+            src = donor_idx[k]
+            for g in list(m.vertex_groups):
+                g.remove([vi])
+            for name, w in donor_w[src]:
+                vg = m.vertex_groups.get(name) or m.vertex_groups.new(name=name)
+                vg.add([vi], w, "REPLACE")
+            nverts += 1
+        glued += 1
+    log(f"配件就近抄权重：{glued} 个岛 / {nverts} 顶点")
+
+
 def arm_chain_weights(m, info, rig):
     """臂链按 x 分段重算权重（供体的臂几乎没权重：forearm 族 0，迁过来等于没绑）。
 
@@ -679,6 +850,44 @@ def attach_texture(m, tex):
     return img
 
 
+def split_into_parts(m, rig, tag, out_dir):
+    """按连通块把整网格拆成独立对象（保留拆件形态），每件自带同名顶点组 + 骨架修改器。
+
+    小配件（凉鞋、蝴蝶结、发带）各自成件，既方便整件刚挂/换材质，
+    又不必把 53 个岛焊成一张网格。返回导出用对象列表。
+    """
+    scene = bpy.context.scene
+    bpy.ops.object.select_all(action="DESELECT")
+    m.select_set(True)
+    bpy.context.view_layer.objects.active = m
+    bpy.ops.object.duplicate()
+    split = bpy.context.object
+    split.name = f"{tag}_split"
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.separate(type="LOOSE")
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    parts = [o for o in scene.objects if o.type == "MESH" and o.name.startswith(f"{tag}_split")]
+    # 按主导骨命名：part_<骨>_<序号>
+    vgname = {g.index: g.name for g in split.vertex_groups}
+    parts.sort(key=lambda o: -len(o.data.vertices))
+    for i, o in enumerate(parts):
+        mass = {}
+        for v in o.data.vertices:
+            for g in v.groups:
+                mass[vgname[g.group]] = mass.get(vgname[g.group], 0) + g.weight
+        dom = max(mass, key=mass.get) if mass else "unweighted"
+        short = dom.replace("DEF-", "").replace(".", "_")
+        o.name = f"part_{i:02d}_{short}"
+    for o in parts:
+        if not any(md.type == "ARMATURE" for md in o.modifiers):
+            md = o.modifiers.new("Armature", "ARMATURE"); md.object = rig
+        o.parent = rig; o.matrix_parent_inverse = rig.matrix_world.inverted()
+    log(f"拆件：{len(parts)} 个对象（最大 {len(parts[0].data.vertices)} 顶点，最小 {len(parts[-1].data.vertices)}）")
+    return parts
+
+
 def main():
     a = parse_args()
     m = import_and_canonicalize(a["obj"])
@@ -699,6 +908,9 @@ def main():
         bpy.ops.object.parent_set(type="ARMATURE_NAME")   # 仅加骨架修改器，不自动权重
         transfer_weights(m, a["weights_from"])
         arm_chain_weights(m, info, rig)
+        leg_chain_weights(m, info, rig)
+        glue_accessories_to_body(m, info)
+        strip_side_bleed(m, info)
         bpy.context.view_layer.objects.active = m
         bpy.ops.object.mode_set(mode="WEIGHT_PAINT")
         bpy.ops.object.vertex_group_limit_total(group_select_mode="ALL", limit=4)
@@ -730,6 +942,25 @@ def main():
                                   export_def_bones=True, export_influence_nb=4,
                                   export_yup=True, export_apply=False)
         log(f"导出 {out_glb} ({os.path.getsize(out_glb)/1e6:.1f} MB)")
+
+    if a.get("split"):
+        parts = split_into_parts(m, rig, tag, a["out_dir"])
+        split_blend = os.path.join(a["out_dir"], f"bind_{tag}_split.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=split_blend, compress=True)
+        split_glb = os.path.join(a["out_dir"], f"bind_{tag}_split.glb")
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in parts:
+            o.select_set(True)
+        rig.select_set(True)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.export_scene.gltf(filepath=split_glb, export_format="GLB", use_selection=True,
+                                  export_skins=True, export_animations=False,
+                                  export_def_bones=True, export_influence_nb=4,
+                                  export_yup=True, export_apply=False)
+        log(f"导出拆件版 {split_glb} ({os.path.getsize(split_glb)/1e6:.1f} MB, {len(parts)} 件)")
+        info["split"] = {"parts": len(parts),
+                         "glb_bytes": os.path.getsize(split_glb),
+                         "names": [o.name for o in parts]}
 
     info.update({"deform_bones": deform, "weights": wstats,
                  "glb_bytes": os.path.getsize(out_glb) if a["glb"] else None})
