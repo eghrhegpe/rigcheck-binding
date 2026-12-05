@@ -850,13 +850,101 @@ def attach_texture(m, tex):
     return img
 
 
-def split_into_parts(m, rig, tag, out_dir):
-    """按连通块把整网格拆成独立对象（保留拆件形态），每件自带同名顶点组 + 骨架修改器。
+PART_LABEL = {
+    "body": "躯干与腿", "skirt": "裙摆外层", "kimono": "和服上身", "kimono_top": "和服领口与胸襟",
+    "obi_bow": "腰带蝴蝶结", "obi_band": "腰带", "arm": "手臂与袖（含手）",
+    "hair_tail": "马尾", "hair_bun": "丸子发髻", "hair_cap": "头顶与后发", "neck_head": "颈与头",
+    "face": "面部", "face_line": "五官细件", "face_detail": "五官小件",
+    "sleeve_trim": "袖口花边", "shoe": "凉鞋", "detail": "细节件", "panel": "衣片",
+}
 
-    小配件（凉鞋、蝴蝶结、发带）各自成件，既方便整件刚挂/换材质，
-    又不必把 53 个岛焊成一张网格。返回导出用对象列表。
+
+def _part_slug(d):
+    """按几何 + 主导骨给连通块起语义名。d 为 bbox/质心/主导骨统计。"""
+    v, z0, z1, zh = d["v"], d["z0"], d["z1"], d["z1"] - d["z0"]
+    cx, cy = d["cx"], d["cy"]
+    side = "L" if cx > 0 else "R"
+    both = d["x0"] < -0.03 and d["x1"] > 0.03
+    span = max(abs(d["x0"] - cx), abs(d["x1"] - cx))
+
+    if z1 < 0.09:
+        return "shoe", f"shoe_{side}"
+    if z1 > 0.93 and abs(cx) > 0.04 and v > 400:
+        return "hair_bun", f"hair_bun_{side}"
+    if z0 > 0.80 or (z0 > 0.75 and z1 > 0.97):
+        if v >= 1000 and d["y1"] < -0.005:
+            return "face", "face"
+        if v >= 1000:
+            return "neck_head", "neck_head"
+        if v >= 400:
+            return "hair_cap", "hair_cap"
+        if zh < 0.03 and d["y1"] < -0.03:
+            return "face_line", "face_line"
+        if cy < -0.02 and v >= 90:
+            return "face_detail", "face_detail"
+        return "detail", ("detail" if abs(cx) < 0.01 else f"detail_{side}")
+    if zh < 0.05 and 0.74 < d["cz"] < 0.80 and abs(cx) > 0.05:
+        return "sleeve_trim", f"sleeve_trim_{side}"
+    if not both and span > 0.15:
+        return "arm", f"arm_{side}"
+    if not both and zh > 0.25 and z0 > 0.55:
+        return "hair_tail", f"hair_tail_{side}"
+    if both:
+        if z0 < 0.10:
+            return "body", "body"
+        if zh < 0.03 and 0.64 < d["cz"] < 0.70:
+            return "obi_band", "obi_band"        # 腰带本体（细薄环带）
+        if z1 > 0.62 and z0 > 0.40:
+            return "kimono", "kimono"          # 和服上身（含前襟、腰带区）
+        if z0 > 0.60:
+            return "kimono_top", "kimono_top"
+        if 0.38 < z0 <= 0.55:
+            return "skirt", "skirt"
+        return "panel", "panel"
+    # 腰带结：中线附近、腰高、前后凸出（前结/后结）
+    if abs(cx) < 0.06 and 0.60 < d["cz"] < 0.72 and (d["y1"] < -0.02 or d["y0"] > 0.015):
+        return "obi_bow", "obi_bow"
+    return "detail", f"detail_{side}"
+
+
+def _part_stats(m, comp):
+    co = [m.data.vertices[i].co for i in comp]
+    xs = [c.x for c in co]; ys = [c.y for c in co]; zs = [c.z for c in co]
+    agg = {}
+    for i in comp:
+        for g in m.data.vertices[i].groups:
+            nm = m.vertex_groups[g.group].name
+            agg[nm] = agg.get(nm, 0) + g.weight
+    dom = max(agg, key=agg.get) if agg else "unweighted"
+    return dict(v=len(comp), x0=min(xs), x1=max(xs), y0=min(ys), y1=max(ys),
+                z0=min(zs), z1=max(zs), cx=sum(xs) / len(xs), cy=sum(ys) / len(ys),
+                cz=sum(zs) / len(zs), dom=dom)
+
+
+def split_into_parts(m, rig, tag, out_dir):
+    """按连通块拆成独立对象（保留拆件形态），并按语义命名。
+
+    每件保留同名顶点组 + 骨架修改器；名字形如 `hair_tail_L`、`shoe_R_02`，
+    重名自动加两位序号，语义分组与中文标签写进 json。
     """
     scene = bpy.context.scene
+    # 先按几何算好每件的语义名（顶点数从大到小，决定序号顺序）
+    stats = []
+    for comp in islands_of(m):
+        d = _part_stats(m, comp)
+        grp, slug = _part_slug(d)
+        stats.append((comp, d, grp, slug))
+    stats.sort(key=lambda t: -t[1]["v"])
+    seen = {}
+    names = {}
+    for comp, d, grp, slug in stats:
+        seen[slug] = seen.get(slug, 0) + 1
+        idx = seen[slug]
+        total = sum(1 for t in stats if t[3] == slug)
+        names[tuple(sorted(comp))] = (slug if total == 1 else f"{slug}_{idx:02d}")
+
+    src_name = m.name
+    m.name = f"{tag}_src"          # 让拆出来的件能拿到干净名字，不会变成 body.001
     bpy.ops.object.select_all(action="DESELECT")
     m.select_set(True)
     bpy.context.view_layer.objects.active = m
@@ -869,23 +957,52 @@ def split_into_parts(m, rig, tag, out_dir):
     bpy.ops.object.mode_set(mode="OBJECT")
 
     parts = [o for o in scene.objects if o.type == "MESH" and o.name.startswith(f"{tag}_split")]
-    # 按主导骨命名：part_<骨>_<序号>
-    vgname = {g.index: g.name for g in split.vertex_groups}
-    parts.sort(key=lambda o: -len(o.data.vertices))
-    for i, o in enumerate(parts):
-        mass = {}
-        for v in o.data.vertices:
-            for g in v.groups:
-                mass[vgname[g.group]] = mass.get(vgname[g.group], 0) + g.weight
-        dom = max(mass, key=mass.get) if mass else "unweighted"
-        short = dom.replace("DEF-", "").replace(".", "_")
-        o.name = f"part_{i:02d}_{short}"
+    used = set()
+    records = []
+    for o in parts:
+        key = None
+        for comp, d, grp, slug in stats:
+            sig = tuple(sorted(comp))
+            if sig in used:
+                continue
+            # 用顶点数与包围盒质心匹配（拆件后索引重排，按几何就近匹配）
+            oco = [v.co for v in o.data.vertices]
+            if len(oco) != d["v"]:
+                continue
+            ocx = sum(c.x for c in oco) / len(oco)
+            ocz = sum(c.z for c in oco) / len(oco)
+            if abs(ocx - d["cx"]) < 1e-3 and abs(ocz - d["cz"]) < 1e-3:
+                key = sig
+                break
+        if key:
+            used.add(key)
+            nm = names[key]
+            grp = next(t[2] for t in stats if tuple(sorted(t[0])) == key)
+        else:
+            nm, grp = f"part_{len(records):02d}", "detail"
+        o.name = nm
+        o.data.name = nm
+        records.append({"name": nm, "group": grp, "label": PART_LABEL.get(grp, grp),
+                        "verts": len(o.data.vertices)})
+
     for o in parts:
         if not any(md.type == "ARMATURE" for md in o.modifiers):
-            md = o.modifiers.new("Armature", "ARMATURE"); md.object = rig
-        o.parent = rig; o.matrix_parent_inverse = rig.matrix_world.inverted()
-    log(f"拆件：{len(parts)} 个对象（最大 {len(parts[0].data.vertices)} 顶点，最小 {len(parts[-1].data.vertices)}）")
-    return parts
+            md = o.modifiers.new("Armature", "ARMATURE")
+            md.object = rig
+        o.parent = rig
+        o.matrix_parent_inverse = rig.matrix_world.inverted()
+
+    # 拆件工程里不留原始整网格（否则与 53 件完全重叠，渲染会花斑）
+    bpy.data.objects.remove(m, do_unlink=True)
+
+    groups = {}
+    for r in records:
+        groups.setdefault(r["group"], 0)
+        groups[r["group"]] += 1
+    log(f"拆件：{len(parts)} 个对象，语义分组 " +
+        ", ".join(f"{PART_LABEL.get(g, g)}×{n}" for g, n in
+                  sorted(groups.items(), key=lambda kv: -kv[1])))
+    return parts, records
 
 
 def main():
@@ -944,7 +1061,7 @@ def main():
         log(f"导出 {out_glb} ({os.path.getsize(out_glb)/1e6:.1f} MB)")
 
     if a.get("split"):
-        parts = split_into_parts(m, rig, tag, a["out_dir"])
+        parts, records = split_into_parts(m, rig, tag, a["out_dir"])
         split_blend = os.path.join(a["out_dir"], f"bind_{tag}_split.blend")
         bpy.ops.wm.save_as_mainfile(filepath=split_blend, compress=True)
         split_glb = os.path.join(a["out_dir"], f"bind_{tag}_split.glb")
@@ -960,7 +1077,8 @@ def main():
         log(f"导出拆件版 {split_glb} ({os.path.getsize(split_glb)/1e6:.1f} MB, {len(parts)} 件)")
         info["split"] = {"parts": len(parts),
                          "glb_bytes": os.path.getsize(split_glb),
-                         "names": [o.name for o in parts]}
+                         "names": [o.name for o in parts],
+                         "manifest": records}
 
     info.update({"deform_bones": deform, "weights": wstats,
                  "glb_bytes": os.path.getsize(out_glb) if a["glb"] else None})
