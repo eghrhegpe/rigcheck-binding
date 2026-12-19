@@ -10,7 +10,7 @@
 | `AI-3d-model-library` | 文档、`AGENTS.md`、主仓 README 状态表 |
 | `rigcheck-tools` | 探针 / 闸门 / `run.py` 代码 |
 | `rigcheck-data` | 读数与台账（`status.json`、`critique/`、`uv/`） |
-| `rigcheck-assets` | 不变量层：参考图 + 生成源 + 各资产账（`asset.json`/`说明.md`） |
+| `rigcheck-assets` | 生成侧：参考图 + 生成源 + G0–G4 日记（`说明.md`）；**不装权威 `asset.json`**（权威台账只在 `rigcheck-dist`） |
 | `rigcheck-dist` | **成品区**：绑定成品 + 权威台账 + S4–S6 日记同址；分发包清单在 git、字节在 Release |
 | **本仓** | **绑定过程件与脚本：「绑定过程石山」（石山大字节排除、`*.py`+`*.md` 收编，2026-12-04 起）** |
 
