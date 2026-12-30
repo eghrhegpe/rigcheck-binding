@@ -9,7 +9,7 @@ from mathutils.bvhtree import BVHTree
 root = Path(os.environ["LIAN_TRIAL_DIR"])
 meta = json.loads((root / "faces.json").read_bytes())
 cloth, left, right = meta["faces"]
-print("edited vertices", meta["changed"], "faces", len(cloth), len(left), len(right))
+print("eligible vertices", meta["changed"], "faces", len(cloth), len(left), len(right))
 assert (len(left), len(right)) == (814, 822)
 ids = np.unique(cloth)
 
@@ -25,11 +25,13 @@ def intersections(xyz):
 
 
 for motion in ("rest", "walk", "left", "right", "sit"):
-    for power in (1, 2, 0.5):
+    for power in ((1, "bare", "bound") if os.getenv("LIAN_MID") else (1, 2, 0.5)):
         frames = np.memmap(root / f"{motion}-{power}.bin", dtype="<f4", mode="r",
                            shape=(120, len(meta["ids"]), 3))
         if power == 1:
             baseline = frames
+        if power == "bare":
+            assert np.array_equal(frames, baseline)
         counts = np.array([intersections(frame) for frame in frames])
         if motion == "sit" and power == 1:
             assert counts[57].tolist() == [278, 243]

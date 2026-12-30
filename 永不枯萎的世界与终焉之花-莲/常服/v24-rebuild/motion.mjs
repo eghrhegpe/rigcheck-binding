@@ -12,7 +12,7 @@ const pos = node => node.getWorldPosition(new Vector3());
 
 async function sample(file, count, motion, radius, power = 1) {
   // Keep binary offsets intact. Only geometry and skinning are needed.
-  const data = fs.readFileSync(file);
+  let data = fs.readFileSync(file);
   const chunk = data.subarray(20, 20 + data.readUInt32LE(12));
   const doc = JSON.parse(chunk);
   assert.equal(doc.extensions.VRMC_springBone.colliders?.length ?? 0, count);
@@ -22,9 +22,37 @@ async function sample(file, count, motion, radius, power = 1) {
   }
   for (const key of ['images','textures','samplers','materials']) delete doc[key];
   for (const mesh of doc.meshes) for (const p of mesh.primitives) delete p.material;
+  const mid = power === 'bare' || power === 'bound';
+  if (mid) {
+    const root = doc.nodes.find(n => n.name === 'SKIRT-ROOT');
+    const springs = doc.extensions.VRMC_springBone.springs;
+    const source = springs.find(s => s.name === 'skirt_SKIRT-0-0');
+    for (const [id,sign] of [[8,1],[9,-1]]) {
+      const turn = new Quaternion().setFromAxisAngle(new Vector3(0,1,0),sign*Math.PI/8);
+      const spring = structuredClone(source);
+      spring.name = 'skirt_SKIRT-'+id+'-0';
+      let parent = root;
+      spring.joints.forEach((j,k) => {
+        const n = structuredClone(doc.nodes[j.node]);
+        delete n.children;
+        n.name = 'SKIRT-'+id+'-'+k;
+        if (!k) {
+          n.translation = new Vector3(...n.translation).applyQuaternion(turn).toArray();
+          n.rotation = turn.clone().multiply(new Quaternion(...n.rotation)).toArray();
+        }
+        j.node = doc.nodes.push(n)-1;
+        (parent.children ??= []).push(j.node);
+        parent = n;
+      });
+      springs.push(spring);
+    }
+  }
   const json = Buffer.from(JSON.stringify(doc));
-  assert(json.length <= chunk.length);
-  chunk.fill(32).set(json);
+  const padded = Buffer.alloc(Math.ceil(json.length/4)*4,32);
+  padded.set(json);
+  data = Buffer.concat([data.subarray(0,20), padded, data.subarray(20+chunk.length)]);
+  data.writeUInt32LE(data.length,8);
+  data.writeUInt32LE(padded.length,12);
   const loader = new GLTFLoader().register(p => new VRMLoaderPlugin(p));
   const { scene, userData: { vrm } } = await loader.parseAsync(Uint8Array.from(data).buffer, '');
   scene.updateMatrixWorld(true);
@@ -33,6 +61,19 @@ async function sample(file, count, motion, radius, power = 1) {
   assert.equal(meshes.length, 1);
   const [mesh] = meshes;
   const { skinIndex, skinWeight } = mesh.geometry.attributes;
+  const extra = new Map();
+  if (mid) {
+    const joints = [...vrm.springBoneManager.joints].filter(j => /^SKIRT-[89]-/.test(j.bone.name));
+    assert.equal(joints.length,4);
+    assert(joints.every(j => j.colliderGroups.length === 2));
+    for (const id of [8,9]) for (let k=0;k<3;k++) {
+      const name = 'SKIRT-'+id+'-'+k;
+      const bone = scene.getObjectByName(name);
+      assert(bone);
+      extra.set(name,mesh.skeleton.bones.push(bone)-1);
+      mesh.skeleton.boneInverses.push(bone.matrixWorld.clone().invert());
+    }
+  }
   const skirt = [];
   for (let i = 0; i < skinIndex.count; i++) {
     let w = 0;
@@ -62,13 +103,30 @@ async function sample(file, count, motion, radius, power = 1) {
       });
       if (sums.size !== 2 || !sums.has('0') || !(sums.has('1') || sums.has('7'))) continue;
       changed++;
-      if (power === 1) continue;
-      const total = [...sums.values()].reduce((a,b)=>a+b);
-      const norm = [...sums.values()].reduce((a,b)=>a+b**power,0);
-      names.forEach((name,k) => {
-        const sum = sums.get(name.match(/^SKIRT-([0-9]+)-/)?.[1]);
-        if (sum) skinWeight.setComponent(i,k,weights[k]*sum**(power-1)*total/norm);
-      });
+      if (power === 1 || power === 'bare') continue;
+      if (power === 'bound') {
+        // Preserve the weight sum at each longitudinal level and use at most four slots.
+        const side = sums.has('1') ? 1 : 7;
+        const before = mesh.getVertexPosition(i,new Vector3());
+        for (let k=0;k<3;k++) {
+          const pair = [0,side].map(id => names.indexOf('SKIRT-'+id+'-'+k));
+          if (!pair.every(j => j >= 0 && weights[j] > 0)) continue;
+          const [a,b] = pair.sort((u,v) => weights[v]-weights[u]);
+          const idx = extra.get('SKIRT-'+(side === 1 ? 8 : 9)+'-'+k);
+          skinIndex.setComponent(i,b,idx);
+          assert.equal(skinIndex.getComponent(i,b),idx);
+          skinWeight.setComponent(i,a,weights[a]-weights[b]);
+          skinWeight.setComponent(i,b,2*weights[b]);
+        }
+        assert(before.distanceTo(mesh.getVertexPosition(i,new Vector3())) < 1e-5);
+      } else {
+        const total = [...sums.values()].reduce((a,b)=>a+b);
+        const norm = [...sums.values()].reduce((a,b)=>a+b**power,0);
+        names.forEach((name,k) => {
+          const sum = sums.get(name.match(/^SKIRT-([0-9]+)-/)?.[1]);
+          if (sum) skinWeight.setComponent(i,k,weights[k]*sum**(power-1)*total/norm);
+        });
+      }
       assert(Math.abs(weights.reduce((a,w,k)=>a+w-skinWeight.getComponent(i,k),0)) < 1e-6);
     }
     assert(changed && groups.every(g => g.size));
@@ -177,7 +235,7 @@ assert(radii.every(r => Number.isFinite(r) && r > 0));
 for (const motion of process.env.LIAN_FRAME_DIR ? ['sit'] : ['rest','walk','left','right','sit']) {
   if (process.env.LIAN_TRIAL_DIR) {
     assert(!process.env.LIAN_FRAME_DIR && radii.length === 1 && radii[0] === 60);
-    for (const power of [1,2,0.5])
+    for (const power of process.env.LIAN_MID ? [1,'bare','bound'] : [1,2,0.5])
       console.log(JSON.stringify(await sample(process.argv[3],2,motion,60,power)));
     continue;
   }
