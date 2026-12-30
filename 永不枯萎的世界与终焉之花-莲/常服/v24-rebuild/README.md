@@ -24,3 +24,25 @@ python _rigcheck/spring/spring_probe.py "$o/candidate.spring.vrm.glb" --run --al
 - 旧回读仅记录组和节点。候选与 v24 的 parse.spring 旧字段完全相同，新增 colliders 保存局部几何。候选 10,338,384 字节，比历史记录少 40 字节，不能据此认定原版形状或交付等价。
 - 对照组去掉 --colliders 及其参数。默认探针以阶跃四元数覆盖原旋转，不能直接模拟从静止姿态抬腿。实验用 measure.mjs 临时副本，将两处 bone.quaternion.copy(q) 改为 bone.quaternion.multiply(q)，旋转轴改为局部 X，分别设置 --drive-bone leftUpperLeg / rightUpperLeg 和 --step-deg 60 / -60。左 +60° 和右 -60° 时，候选裙链 2 和 6 的末端最大位移分别为 55.45 和 65.96 mm，与无碰撞对照有差异。仅证明有响应，未验证整段动作穿模、坐姿或 S6。
 - 若找回历史 spring.vrm.glb，先核对历史摘要 80fb0c38…，再用 spring_probe 回读局部 offset、tail、radius 和形状，逐项比对后再决定是否采用。
+
+## 动作对照
+
+接上面的复跑命令。仅在内存中改变求解半径，测量始终用髋到膝的 39 mm 胶囊。
+
+```powershell
+python _rigcheck/spring/spring_inject.py "$o/v24.vrm.glb" "$o/control.glb" --skirt
+$env:RIGCHECK_SPRING_NODE_MODULES = (Resolve-Path "rigcheck-binding/$d/绑定过程石山/vrm_engine_test/node_modules").Path
+node "rigcheck-binding/$d/常服/v24-rebuild/motion.mjs" "$o/control.glb" "$o/candidate.spring.vrm.glb" 35 39 45 50 55 60
+```
+
+每组重载，60 Hz 预热 60 帧后测 120 帧。按足尖方向屈髋，步行只模拟双腿反相摆动 ±30° 和屈膝。单腿用一秒抬到 60°，坐姿双髋双膝用一秒屈到 90°，随后保持。选裙链累计权重超过 0.5 的 16,832 个顶点，逐帧 CPU 蒙皮。hits 为进入任一胶囊的顶点帧次，同帧同点只计一次。peak 为单帧最多点数，frame 为最深侵入帧，从 0 起，未侵入记 -1。
+
+|动作|无碰撞 hits|39 mm hits|60 mm hits|最大深度 mm（无 / 39 / 60）|
+|---|---:|---:|---:|---|
+|静止|0|0|0|0 / 0 / 0|
+|摆腿|352|352|352|6.72 / 6.72 / 6.72|
+|左抬|43034|43034|32904|30.37 / 30.37 / 26.71|
+|右抬|38263|38263|36977|26.53 / 26.53 / 25.42|
+|坐姿|225905|258688|198113|38.77 / 38.91 / 37.49|
+
+39 mm 坐姿累计侵入增加 14.5%。60 mm 虽有下降，坐姿第 57 帧仍接近骨轴。代理距离无法覆盖真实腿面、低权重裙片和裙摆外翻，不能据此升版或通过 S6。下一步优先核对该帧的裙链和真实腿面。
