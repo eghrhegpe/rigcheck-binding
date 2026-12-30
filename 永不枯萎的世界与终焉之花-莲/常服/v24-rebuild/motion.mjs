@@ -76,6 +76,36 @@ async function sample(file, count, motion, radius) {
       if (motion === 'sit' && t === 119) assert(line.delta(new Vector3()).normalize().dot(forward) > 0.95);
       return line;
     });
+    if (process.env.LIAN_FRAME_DIR && motion === 'sit' && (t === 0 || t === 57)) {
+      const vertices = Array.from({length: skinIndex.count}, (_, i) => {
+        const weights = {};
+        for (let k = 0; k < 4; k++) {
+          const w = skinWeight.getComponent(i,k);
+          if (w) weights[mesh.skeleton.bones[skinIndex.getComponent(i,k)].name] = w;
+        }
+        return [mesh.localToWorld(mesh.getVertexPosition(i,v)).toArray(), weights];
+      });
+      const joints = [...vrm.springBoneManager.joints].filter(j => j.bone.name.startsWith('SKIRT')).map(j => ({
+        bone: j.bone.name, child: j.child.name, head: pos(j.bone).toArray(), tail: pos(j.child).toArray(),
+        hit: j.settings.hitRadius, gaps: j.colliderGroups.flatMap(g => g.colliders.map(c =>
+          c.shape.calculateCollision(c.colliderMatrix, pos(j.child), j.settings.hitRadius, new Vector3())))
+      }));
+      assert.equal(joints.length,16);
+      assert(joints.every(j => j.gaps.length === count));
+      // Isolate the two bone contributions at the v24 60 mm worst proxy vertex.
+      const witness = 47429;
+      const rigid = {};
+      for (let k = 0; k < 4; k++) {
+        if (!skinWeight.getComponent(witness,k)) continue;
+        const idx = skinIndex.getComponent(witness,k);
+        const bone = mesh.skeleton.bones[idx];
+        rigid[bone.name] = new Vector3().fromBufferAttribute(mesh.geometry.attributes.position,witness)
+          .applyMatrix4(mesh.bindMatrix).applyMatrix4(mesh.skeleton.boneInverses[idx])
+          .applyMatrix4(bone.matrixWorld).applyMatrix4(mesh.bindMatrixInverse).applyMatrix4(mesh.matrixWorld).toArray();
+      }
+      fs.writeFileSync(path.join(process.env.LIAN_FRAME_DIR, 'sit-' + radius + '-' + t + '.json'),
+        JSON.stringify({vertices, joints, witness, rigid, indices: Array.from(mesh.geometry.index.array), segments}));
+    }
     let inside = 0;
     for (const i of skirt) {
       mesh.localToWorld(mesh.getVertexPosition(i,v));
@@ -93,7 +123,7 @@ async function sample(file, count, motion, radius) {
 const radii = process.argv.slice(4).map(Number);
 if (!radii.length) radii.push(39);
 assert(radii.every(r => Number.isFinite(r) && r > 0));
-for (const motion of ['rest','walk','left','right','sit']) {
+for (const motion of process.env.LIAN_FRAME_DIR ? ['sit'] : ['rest','walk','left','right','sit']) {
   const control = await sample(process.argv[2], 0, motion, 0);
   console.log(JSON.stringify(control));
   for (const radius of radii) {
