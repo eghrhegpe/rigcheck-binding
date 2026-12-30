@@ -10,7 +10,7 @@ const { VRMLoaderPlugin } = await dep('@pixiv/three-vrm/lib/three-vrm.module.js'
 globalThis.self ??= globalThis;
 const pos = node => node.getWorldPosition(new Vector3());
 
-async function sample(file, count, motion, radius) {
+async function sample(file, count, motion, radius, power = 1) {
   // Keep binary offsets intact. Only geometry and skinning are needed.
   const data = fs.readFileSync(file);
   const chunk = data.subarray(20, 20 + data.readUInt32LE(12));
@@ -43,6 +43,51 @@ async function sample(file, count, motion, radius) {
     if (w > 0.5) skirt.push(i);
   }
   assert(skirt.length);
+  const trial = process.env.LIAN_TRIAL_DIR;
+  let ids, output, changed = 0;
+  if (trial) {
+    const groups = [new Set(skirt), new Set(), new Set()];
+    for (let i = 0; i < skinIndex.count; i++) {
+      const names = Array.from({length:4}, (_,k) => mesh.skeleton.bones[skinIndex.getComponent(i,k)].name);
+      const weights = names.map((_,k) => skinWeight.getComponent(i,k));
+      for (const [j,side] of ['L','R'].entries()) {
+        if (weights.reduce((a,w,k) => a + (names[k].startsWith('DEF-thigh'+side) ? w : 0),0) > .8)
+          groups[j+1].add(i);
+      }
+      if (!groups[0].has(i)) continue;
+      const sums = new Map();
+      names.forEach((name,k) => {
+        const chain = name.match(/^SKIRT-([0-9]+)-/)?.[1];
+        if (chain && weights[k]) sums.set(chain,(sums.get(chain) ?? 0)+weights[k]);
+      });
+      if (sums.size !== 2 || !sums.has('0') || !(sums.has('1') || sums.has('7'))) continue;
+      changed++;
+      if (power === 1) continue;
+      const total = [...sums.values()].reduce((a,b)=>a+b);
+      const norm = [...sums.values()].reduce((a,b)=>a+b**power,0);
+      names.forEach((name,k) => {
+        const sum = sums.get(name.match(/^SKIRT-([0-9]+)-/)?.[1]);
+        if (sum) skinWeight.setComponent(i,k,weights[k]*sum**(power-1)*total/norm);
+      });
+      assert(Math.abs(weights.reduce((a,w,k)=>a+w-skinWeight.getComponent(i,k),0)) < 1e-6);
+    }
+    assert(changed && groups.every(g => g.size));
+    ids = [...new Set(groups.flatMap(g => [...g]))];
+    const index = new Map(ids.map((id,i) => [id,i]));
+    const faces = groups.map(g => {
+      const result = [], a = mesh.geometry.index.array;
+      for (let i=0;i<a.length;i+=3)
+        if (g.has(a[i]) && g.has(a[i+1]) && g.has(a[i+2]))
+          result.push([index.get(a[i]),index.get(a[i+1]),index.get(a[i+2])]);
+      return result;
+    });
+    fs.mkdirSync(trial,{recursive:true});
+    const meta = JSON.stringify({ids,faces,changed});
+    const manifest = path.join(trial,'faces.json');
+    if (fs.existsSync(manifest)) assert.equal(fs.readFileSync(manifest,'utf8'),meta);
+    else fs.writeFileSync(manifest,meta);
+    output = fs.openSync(path.join(trial,motion+'-'+power+'.bin'),'w');
+  }
   const legs = ['left','right'].map(side => {
     const bone = key => vrm.humanoid.getRawBoneNode(side + key);
     const hip = bone('UpperLeg'), knee = bone('LowerLeg');
@@ -106,6 +151,11 @@ async function sample(file, count, motion, radius) {
       fs.writeFileSync(path.join(process.env.LIAN_FRAME_DIR, 'sit-' + radius + '-' + t + '.json'),
         JSON.stringify({vertices, joints, witness, rigid, indices: Array.from(mesh.geometry.index.array), segments}));
     }
+    if (trial) {
+      const xyz = new Float32Array(ids.length*3);
+      ids.forEach((id,i) => mesh.localToWorld(mesh.getVertexPosition(id,v)).toArray(xyz,3*i));
+      fs.writeSync(output,xyz);
+    }
     let inside = 0;
     for (const i of skirt) {
       mesh.localToWorld(mesh.getVertexPosition(i,v));
@@ -117,13 +167,20 @@ async function sample(file, count, motion, radius) {
     hits += inside;
     peak = Math.max(peak,inside);
   }
-  return { motion, count, radius, vertices: skirt.length, hits, peak, worstMm: +worst.toFixed(2), frame };
+  if (trial) fs.closeSync(output);
+  return { motion, ...(trial ? {power} : {}), count, radius, vertices: skirt.length, hits, peak, worstMm: +worst.toFixed(2), frame };
 }
 
 const radii = process.argv.slice(4).map(Number);
 if (!radii.length) radii.push(39);
 assert(radii.every(r => Number.isFinite(r) && r > 0));
 for (const motion of process.env.LIAN_FRAME_DIR ? ['sit'] : ['rest','walk','left','right','sit']) {
+  if (process.env.LIAN_TRIAL_DIR) {
+    assert(!process.env.LIAN_FRAME_DIR && radii.length === 1 && radii[0] === 60);
+    for (const power of [1,2,0.5])
+      console.log(JSON.stringify(await sample(process.argv[3],2,motion,60,power)));
+    continue;
+  }
   const control = await sample(process.argv[2], 0, motion, 0);
   console.log(JSON.stringify(control));
   for (const radius of radii) {
